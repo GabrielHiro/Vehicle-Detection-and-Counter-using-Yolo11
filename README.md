@@ -23,12 +23,14 @@ This project implements **vehicle detection and counting** using **YOLOv11** and
 
 ## 📂 Project Setup
 
-### 1️⃣ Install Dependencies
+### 1️⃣ Ambiente virtual e dependências
 
-Ensure you have Python 3.8+ installed. Then, install the required libraries:
+Certifique-se de ter Python 3.8+ instalado. Em seguida, crie e ative um ambiente virtual e instale as dependências:
 
 ```bash
-pip install ultralytics opencv-python numpy torch torchvision torchaudio
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 ```
 
 ### 2️⃣ Download YOLO11 Model
@@ -37,10 +39,24 @@ Download the **YOLO11 weights** file (`yolo11l.pt`) from [this link](https://doc
 
 
 
-### 3️⃣ Run the Project
+### 3️⃣ Executar o projeto
+
+Execução padrão:
 
 ```bash
-python main.py
+python main.py --show
+```
+
+Para melhor desempenho em máquinas sem GPU, rode sem a janela (mais rápido) e com imagem menor:
+
+```bash
+python main.py --imgsz 512 --conf 0.35 --show  # remova --show para ganhar FPS
+```
+
+Se tiver GPU NVIDIA (CUDA), o script usa automaticamente FP16; você pode fixar o dispositivo:
+
+```bash
+python main.py --device cuda --imgsz 640 --conf 0.35
 ```
 
 ## 🎥 Input and Output
@@ -60,15 +76,26 @@ python main.py
 
 ## 🎯 Customization
 
-- Change the input video path in `cap = cv2.VideoCapture('./test videos/test video_1.mp4')`.
-- Modify `line_y_red = 430` to change the red line position.
-- Adjust `classes=[1,2,3,5,6,7]` to track specific object categories:
+- Change the input video path with `--source` (ex: `--source "./test videos/test video_1.mp4"`).
+- Modify red line position with `--line-y` (default: 430).
+- Adjust `--classes 1 2 3 5 6 7` to track specific object categories:
   - `1` - Bicycle 🚲
   - `2` - Car 🚗
   - `3` - Motorcycle 🏍️
   - `5` - Bus 🚌
   - `6` - Train 🚆
   - `7` - Truck 🚛
+
+### ⚡ Parâmetros de performance úteis
+
+- `--imgsz`: reduz a resolução de inferência (ex.: 512 ou 416) para aumentar FPS.
+- `--conf` e `--iou`: ajuste de confiança e NMS para equilibrar precisão/velocidade.
+- `--max-det`: limite de detecções por frame (reduzir pode ajudar desempenho).
+- `--vid-stride`: pula frames (ex.: 2 processa 1 a cada 2 frames, mantendo a duração do vídeo de saída).
+- `--device`: `auto` (padrão), `cpu` ou `cuda`.
+- `--half`: força FP16 (aplicado automaticamente se `cuda`).
+- `--tracker`: `bytetrack.yaml` (padrão) ou `botsort.yaml`.
+- `--show`: exibe a janela (desative para mais FPS).
 
 ## 📝 Future Improvements
 
