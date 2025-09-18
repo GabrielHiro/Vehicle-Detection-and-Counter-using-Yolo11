@@ -21,8 +21,10 @@ typedef struct {
     GtkWidget *classes_entry;
     GtkWidget *display_check;
     GtkWidget *status_bar;
+    GtkWidget *progress_bar;
     GtkWidget *start_button;
     GtkWidget *stop_button;
+    GtkWidget *start_nodisplay_button;
     GtkWidget *select_roi_toggle;
     GtkWidget *select_line_toggle;
     
@@ -73,6 +75,11 @@ static gboolean on_motion_notify(GtkWidget* widget, GdkEventMotion* event, gpoin
 static gboolean on_key_press(GtkWidget* widget, GdkEventKey* event, gpointer user_data);
 static void queue_redraw();
 static void set_selection_mode(int roi_mode, int line_mode);
+static gpointer processing_thread_func(gpointer data);
+static gboolean ui_update_progress(gpointer data);
+static void show_final_report(const CountingStats& stats, const char* output_path);
+typedef struct { CountingStats stats; char output_path[256]; } FinishData;
+static gboolean on_processing_finished(gpointer user_data);
 
 // Função para selecionar arquivo
 void select_file(GtkWidget *entry, const char *title, GtkFileChooserAction action) {
@@ -218,27 +225,14 @@ void start_processing() {
     
     // Iniciar processamento em uma thread separada
     gui_data.is_processing = 1;
+    gtk_widget_set_sensitive(gui_data.start_button, FALSE);
+    gtk_widget_set_sensitive(gui_data.start_nodisplay_button, FALSE);
+    gtk_widget_set_sensitive(gui_data.stop_button, TRUE);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(gui_data.progress_bar), 0.0);
     update_status("Processando vídeo...");
-    
-    // Na prática, você iniciaria uma thread aqui
-    // Por simplicidade, vamos chamar diretamente
-    CountingStats stats = video_processor_run();
-    
-    // Exibir resultados
-    char result_message[256];
-    sprintf(result_message, "Resultados: %d subindo, %d descendo, %d total", 
-            stats.vehicles_up, stats.vehicles_down, stats.total_vehicles);
-    update_status(result_message);
-    
-    // Limpar recursos
-    video_processor_cleanup();
-    tracker_cleanup();
-    detector_cleanup();
-    
-    // Restaurar estado da interface
-    gui_data.is_processing = 0;
-    gtk_widget_set_sensitive(gui_data.start_button, TRUE);
-    gtk_widget_set_sensitive(gui_data.stop_button, FALSE);
+    video_processor_reset_stop();
+    g_timeout_add(200, ui_update_progress, NULL);
+    g_thread_new("processing-thread", processing_thread_func, NULL);
 }
 
 // Callback para botão de iniciar
@@ -252,17 +246,9 @@ void on_stop_button_clicked(GtkButton *button, gpointer user_data) {
         return;
     }
     
-    // Na prática, você interromperia a thread de processamento aqui
-    update_status("Processamento interrompido");
-    
-    // Limpar recursos
-    video_processor_cleanup();
-    tracker_cleanup();
-    detector_cleanup();
-    
-    // Restaurar estado da interface
-    gui_data.is_processing = 0;
-    gtk_widget_set_sensitive(gui_data.start_button, TRUE);
+    // Solicitar parada da thread de processamento (limpeza ocorrerá no callback de finalização)
+    video_processor_request_stop();
+    update_status("Interrompendo processamento...");
     gtk_widget_set_sensitive(gui_data.stop_button, FALSE);
 }
 
@@ -584,10 +570,18 @@ int gui_init(int argc, char* argv[], GUIConfig* config) {
     gtk_box_set_spacing(GTK_BOX(button_box), 10);
     gtk_box_pack_start(GTK_BOX(main_vbox), button_box, FALSE, FALSE, 0);
     
-    // Botão de iniciar
+    // Botão de iniciar (com visualização atual)
     gui_data.start_button = gtk_button_new_with_label("Iniciar Processamento");
     g_signal_connect(gui_data.start_button, "clicked", G_CALLBACK(on_start_button_clicked), NULL);
     gtk_container_add(GTK_CONTAINER(button_box), gui_data.start_button);
+    
+    // Botão de iniciar sem visualização
+    gui_data.start_nodisplay_button = gtk_button_new_with_label("Iniciar (sem visualização)");
+    g_signal_connect(gui_data.start_nodisplay_button, "clicked", G_CALLBACK(+[] (GtkButton*, gpointer){
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(gui_data.display_check), FALSE);
+        on_start_button_clicked(NULL, NULL);
+    }), NULL);
+    gtk_container_add(GTK_CONTAINER(button_box), gui_data.start_nodisplay_button);
     
     // Botão de parar
     gui_data.stop_button = gtk_button_new_with_label("Parar Processamento");
@@ -603,6 +597,10 @@ int gui_init(int argc, char* argv[], GUIConfig* config) {
     GtkWidget *load_config_button = gtk_button_new_with_label("Carregar Configuração");
     g_signal_connect(load_config_button, "clicked", G_CALLBACK(on_load_config_button_clicked), NULL);
     gtk_container_add(GTK_CONTAINER(button_box), load_config_button);
+    
+    // Barra de progresso
+    gui_data.progress_bar = gtk_progress_bar_new();
+    gtk_box_pack_start(GTK_BOX(main_vbox), gui_data.progress_bar, FALSE, FALSE, 4);
     
     // Barra de status
     gui_data.status_bar = gtk_statusbar_new();
@@ -640,6 +638,85 @@ void gui_run() {
 // Libera recursos da interface gráfica
 void gui_cleanup() {
     // Nada a fazer aqui, GTK cuida da limpeza
+}
+
+// Thread de processamento
+static gpointer processing_thread_func(gpointer data) {
+    // Executar pipeline
+    CountingStats stats = video_processor_run();
+    // Preparar dados para finalizar na thread principal
+    FinishData* fd = new FinishData();
+    fd->stats = stats;
+    strncpy(fd->output_path, gui_data.output_path, sizeof(fd->output_path)-1);
+    fd->output_path[sizeof(fd->output_path)-1] = '\0';
+    g_idle_add_full(G_PRIORITY_DEFAULT, on_processing_finished, fd, NULL);
+    return NULL;
+}
+
+static gboolean on_processing_finished(gpointer user_data) {
+    FinishData* fd = (FinishData*)user_data;
+    // Mostrar resultados
+    char result_message[256];
+    sprintf(result_message, "Resultados: %d subindo, %d descendo, %d total", 
+            fd->stats.vehicles_up, fd->stats.vehicles_down, fd->stats.total_vehicles);
+    update_status(result_message);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(gui_data.progress_bar), 1.0);
+    
+    // Limpar recursos
+    video_processor_cleanup();
+    tracker_cleanup();
+    detector_cleanup();
+    
+    // Restaurar estado
+    gui_data.is_processing = 0;
+    gtk_widget_set_sensitive(gui_data.start_button, TRUE);
+    gtk_widget_set_sensitive(gui_data.start_nodisplay_button, TRUE);
+    gtk_widget_set_sensitive(gui_data.stop_button, FALSE);
+    
+    // Diálogo final: abrir vídeo de saída?
+    show_final_report(fd->stats, fd->output_path);
+    
+    delete fd;
+    return FALSE; // run once
+}
+
+static gboolean ui_update_progress(gpointer data) {
+    if (!gui_data.is_processing) return FALSE; // para o timer
+    int cur=0, tot=0;
+    if (video_processor_get_progress(&cur, &tot) && tot > 0) {
+        double frac = (double)cur / (double)tot;
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(gui_data.progress_bar), frac);
+        char txt[64];
+        snprintf(txt, sizeof(txt), "%d/%d", cur, tot);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(gui_data.progress_bar), txt);
+        gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(gui_data.progress_bar), TRUE);
+    }
+    return TRUE; // continue
+}
+
+static void show_final_report(const CountingStats& stats, const char* output_path) {
+    GtkWidget* dialog = gtk_message_dialog_new(GTK_WINDOW(gui_data.window), GTK_DIALOG_MODAL,
+        GTK_MESSAGE_INFO, GTK_BUTTONS_NONE,
+        "Processamento concluído!\nUp: %d | Down: %d | Total: %d\nDeseja abrir o vídeo de saída?",
+        stats.vehicles_up, stats.vehicles_down, stats.total_vehicles);
+    gtk_dialog_add_buttons(GTK_DIALOG(dialog), "Não", GTK_RESPONSE_NO, "Sim", GTK_RESPONSE_YES, NULL);
+    int resp = gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    if (resp == GTK_RESPONSE_YES) {
+        if (output_path && output_path[0]) {
+            // Tentar abrir com xdg-open
+            char cmd[512];
+            snprintf(cmd, sizeof(cmd), "xdg-open '%s'", output_path);
+            int rc = system(cmd);
+            (void)rc;
+        } else {
+            GtkWidget* d = gtk_message_dialog_new(GTK_WINDOW(gui_data.window), GTK_DIALOG_MODAL,
+                GTK_MESSAGE_WARNING, GTK_BUTTONS_OK,
+                "Nenhum caminho de vídeo de saída foi definido.");
+            gtk_dialog_run(GTK_DIALOG(d));
+            gtk_widget_destroy(d);
+        }
+    }
 }
 
 // ==========================

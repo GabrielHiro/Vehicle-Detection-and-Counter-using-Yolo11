@@ -7,6 +7,9 @@ static cv::VideoCapture capture;
 static cv::VideoWriter writer;
 static bool capture_open = false;
 static bool writer_open = false;
+static volatile bool stop_requested = false;
+static int progress_current = 0;
+static int progress_total = 0;
 
 int video_processor_init(VideoProcessorConfig* config) {
     if (!config || !config->input_path[0]) {
@@ -29,6 +32,9 @@ int video_processor_init(VideoProcessorConfig* config) {
     int width = (int)capture.get(cv::CAP_PROP_FRAME_WIDTH);
     int height = (int)capture.get(cv::CAP_PROP_FRAME_HEIGHT);
     double fps = capture.get(cv::CAP_PROP_FPS);
+    progress_total = (int)capture.get(cv::CAP_PROP_FRAME_COUNT);
+    progress_current = 0;
+    stop_requested = false;
     
     // Criar vídeo de saída se necessário
     if (config->output_path[0]) {
@@ -68,6 +74,10 @@ CountingStats video_processor_run() {
     // Processar frames
     cv::Mat frame;
     while (capture.read(frame)) {
+        progress_current++;
+        if (stop_requested) {
+            break;
+        }
         // Processar apenas frames de acordo com o stride
         if (frame_count % current_config.video_stride == 0) {
             // Converter frame para formato adequado
@@ -176,4 +186,19 @@ void video_processor_cleanup() {
         writer.release();
         writer_open = false;
     }
+}
+
+void video_processor_request_stop() {
+    stop_requested = true;
+}
+
+void video_processor_reset_stop() {
+    stop_requested = false;
+}
+
+int video_processor_get_progress(int* current, int* total) {
+    if (!capture_open) return 0;
+    if (current) *current = progress_current;
+    if (total) *total = progress_total;
+    return 1;
 }

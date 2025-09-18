@@ -29,4 +29,13 @@ CountingStats video_processor_run();
 // Libera recursos do processador de vídeo
 void video_processor_cleanup();
 
+// Solicita parada graciosa do processamento (verificada entre frames)
+void video_processor_request_stop();
+
+// Reseta o sinal de parada antes de iniciar novo processamento
+void video_processor_reset_stop();
+
+// Obtém progresso atual (frames lidos) e total estimado; retorna 1 se disponível
+int video_processor_get_progress(int* current, int* total);
+
 #endif // VIDEO_PROCESSOR_H
