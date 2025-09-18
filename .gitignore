@@ -1,3 +1,7 @@
 venv/*
 *.mp4
 *.pt
+cpp_version/models/*
+c_version/build/*
+c_version/bin/*
+*.o
