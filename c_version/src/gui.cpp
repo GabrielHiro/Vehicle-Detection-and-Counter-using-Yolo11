@@ -3,10 +3,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <opencv2/opencv.hpp>
+#include <algorithm>
+#include <cmath>
 
 // Estrutura para armazenar widgets e dados da interface
 typedef struct {
     GtkWidget *window;
+    GtkWidget *drawing_area;
     GtkWidget *model_entry;
     GtkWidget *input_entry;
     GtkWidget *output_entry;
@@ -19,6 +23,8 @@ typedef struct {
     GtkWidget *status_bar;
     GtkWidget *start_button;
     GtkWidget *stop_button;
+    GtkWidget *select_roi_toggle;
+    GtkWidget *select_line_toggle;
     
     // Configurações atuais
     char model_path[256];
@@ -33,11 +39,40 @@ typedef struct {
     
     // Flag para indicar se o processamento está em execução
     int is_processing;
+
+    // Pré-visualização e interação
+    int video_width;
+    int video_height;
+    int has_preview;
+    double zoom_scale; // 1.0 = tamanho para caber
+    cv::Mat preview_bgr;
+
+    // ROI em coordenadas do vídeo original
+    int has_roi;
+    cv::Rect roi_rect;
+    // Estado de seleção
+    int selecting_roi;
+    int selecting_line;
+    int is_dragging;
+    cv::Point drag_start_orig;
 } GUIData;
 
 // Variáveis globais
 static GUIConfig current_config;
 static GUIData gui_data;
+
+// Forward declaration para função utilizada antes da definição
+void update_status(const char *message);
+
+// Helpers de preview e desenho
+static void load_preview_from_video(const char* path);
+static gboolean on_draw(GtkWidget* widget, cairo_t* cr, gpointer user_data);
+static gboolean on_button_press(GtkWidget* widget, GdkEventButton* event, gpointer user_data);
+static gboolean on_button_release(GtkWidget* widget, GdkEventButton* event, gpointer user_data);
+static gboolean on_motion_notify(GtkWidget* widget, GdkEventMotion* event, gpointer user_data);
+static gboolean on_key_press(GtkWidget* widget, GdkEventKey* event, gpointer user_data);
+static void queue_redraw();
+static void set_selection_mode(int roi_mode, int line_mode);
 
 // Função para selecionar arquivo
 void select_file(GtkWidget *entry, const char *title, GtkFileChooserAction action) {
@@ -69,6 +104,12 @@ void on_model_button_clicked(GtkButton *button, gpointer user_data) {
 // Callback para botão de seleção de vídeo de entrada
 void on_input_button_clicked(GtkButton *button, gpointer user_data) {
     select_file(gui_data.input_entry, "Selecionar Vídeo de Entrada", GTK_FILE_CHOOSER_ACTION_OPEN);
+    const char* path = gtk_entry_get_text(GTK_ENTRY(gui_data.input_entry));
+    if (path && *path) {
+        load_preview_from_video(path);
+        queue_redraw();
+        update_status("Pré-visualização carregada. Use os botões para selecionar ROI ou Linha. Zoom: + / - / 0");
+    }
 }
 
 // Callback para botão de seleção de vídeo de saída
@@ -79,6 +120,19 @@ void on_output_button_clicked(GtkButton *button, gpointer user_data) {
 // Função para atualizar a barra de status
 void update_status(const char *message) {
     gtk_statusbar_push(GTK_STATUSBAR(gui_data.status_bar), 0, message);
+}
+
+static void queue_redraw() {
+    if (gui_data.drawing_area) {
+        gtk_widget_queue_draw(gui_data.drawing_area);
+    }
+}
+
+static void set_selection_mode(int roi_mode, int line_mode) {
+    gui_data.selecting_roi = roi_mode;
+    gui_data.selecting_line = line_mode;
+    if (gui_data.select_roi_toggle) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(gui_data.select_roi_toggle), roi_mode);
+    if (gui_data.select_line_toggle) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(gui_data.select_line_toggle), line_mode);
 }
 
 // Função para iniciar o processamento de vídeo
@@ -294,6 +348,12 @@ int gui_save_config(const char* config_path) {
     fprintf(file, "video_stride=%d\n", gui_data.video_stride);
     fprintf(file, "classes=%s\n", gui_data.classes_str);
     fprintf(file, "show_display=%d\n", gui_data.show_display);
+    if (gui_data.has_roi) {
+        fprintf(file, "roi_x=%d\n", gui_data.roi_rect.x);
+        fprintf(file, "roi_y=%d\n", gui_data.roi_rect.y);
+        fprintf(file, "roi_w=%d\n", gui_data.roi_rect.width);
+        fprintf(file, "roi_h=%d\n", gui_data.roi_rect.height);
+    }
     
     fclose(file);
     return 1;
@@ -343,6 +403,18 @@ int gui_load_config(const char* config_path) {
             } else if (strcmp(key, "show_display") == 0) {
                 gui_data.show_display = atoi(value);
                 gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(gui_data.display_check), gui_data.show_display);
+            } else if (strcmp(key, "roi_x") == 0) {
+                gui_data.roi_rect.x = atoi(value);
+                gui_data.has_roi = 1;
+            } else if (strcmp(key, "roi_y") == 0) {
+                gui_data.roi_rect.y = atoi(value);
+                gui_data.has_roi = 1;
+            } else if (strcmp(key, "roi_w") == 0) {
+                gui_data.roi_rect.width = atoi(value);
+                gui_data.has_roi = 1;
+            } else if (strcmp(key, "roi_h") == 0) {
+                gui_data.roi_rect.height = atoi(value);
+                gui_data.has_roi = 1;
             }
         }
     }
@@ -371,6 +443,8 @@ int gui_init(int argc, char* argv[], GUIConfig* config) {
     gtk_window_set_title(GTK_WINDOW(gui_data.window), "Detector e Contador de Veículos");
     gtk_window_set_default_size(GTK_WINDOW(gui_data.window), current_config.window_width, current_config.window_height);
     g_signal_connect(gui_data.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    gtk_widget_add_events(gui_data.window, GDK_KEY_PRESS_MASK);
+    g_signal_connect(gui_data.window, "key-press-event", G_CALLBACK(on_key_press), NULL);
     
     // Layout principal
     GtkWidget *main_vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
@@ -378,7 +452,7 @@ int gui_init(int argc, char* argv[], GUIConfig* config) {
     
     // Frame para configurações
     GtkWidget *config_frame = gtk_frame_new("Configurações");
-    gtk_box_pack_start(GTK_BOX(main_vbox), config_frame, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(main_vbox), config_frame, FALSE, FALSE, 0);
     
     // Grid para organizar os widgets
     GtkWidget *grid = gtk_grid_new();
@@ -472,6 +546,37 @@ int gui_init(int argc, char* argv[], GUIConfig* config) {
     gui_data.display_check = gtk_check_button_new_with_label("Mostrar visualização");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(gui_data.display_check), TRUE);
     gtk_grid_attach(GTK_GRID(grid), gui_data.display_check, 0, 8, 3, 1);
+
+    // Controles de seleção
+    GtkWidget *selection_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gui_data.select_roi_toggle = gtk_toggle_button_new_with_label("Selecionar ROI");
+    gui_data.select_line_toggle = gtk_toggle_button_new_with_label("Selecionar Linha");
+    g_signal_connect(gui_data.select_roi_toggle, "toggled", G_CALLBACK(+[] (GtkToggleButton* btn, gpointer){
+        gboolean active = gtk_toggle_button_get_active(btn);
+        set_selection_mode(active, active ? 0 : gui_data.selecting_line);
+        if (active) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(gui_data.select_line_toggle), FALSE);
+    }), NULL);
+    g_signal_connect(gui_data.select_line_toggle, "toggled", G_CALLBACK(+[] (GtkToggleButton* btn, gpointer){
+        gboolean active = gtk_toggle_button_get_active(btn);
+        set_selection_mode(active ? 0 : gui_data.selecting_roi, active);
+        if (active) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(gui_data.select_roi_toggle), FALSE);
+    }), NULL);
+    gtk_box_pack_start(GTK_BOX(selection_box), gui_data.select_roi_toggle, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(selection_box), gui_data.select_line_toggle, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(main_vbox), selection_box, FALSE, FALSE, 0);
+
+    // Área de pré-visualização
+    GtkWidget *preview_frame = gtk_frame_new("Pré-visualização");
+    gtk_box_pack_start(GTK_BOX(main_vbox), preview_frame, TRUE, TRUE, 0);
+    gui_data.drawing_area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(gui_data.drawing_area, 960, 540);
+    gtk_container_add(GTK_CONTAINER(preview_frame), gui_data.drawing_area);
+    gtk_widget_add_events(gui_data.drawing_area,
+        GDK_BUTTON_PRESS_MASK | GDK_POINTER_MOTION_MASK | GDK_BUTTON_RELEASE_MASK | GDK_SCROLL_MASK);
+    g_signal_connect(gui_data.drawing_area, "draw", G_CALLBACK(on_draw), NULL);
+    g_signal_connect(gui_data.drawing_area, "button-press-event", G_CALLBACK(on_button_press), NULL);
+    g_signal_connect(gui_data.drawing_area, "button-release-event", G_CALLBACK(on_button_release), NULL);
+    g_signal_connect(gui_data.drawing_area, "motion-notify-event", G_CALLBACK(on_motion_notify), NULL);
     
     // Botões de controle
     GtkWidget *button_box = gtk_button_box_new(GTK_ORIENTATION_HORIZONTAL);
@@ -506,6 +611,15 @@ int gui_init(int argc, char* argv[], GUIConfig* config) {
     
     // Inicializar flags
     gui_data.is_processing = 0;
+    gui_data.has_preview = 0;
+    gui_data.video_width = 0;
+    gui_data.video_height = 0;
+    gui_data.zoom_scale = 1.0;
+    gui_data.has_roi = 0;
+    gui_data.roi_rect = cv::Rect(0,0,0,0);
+    gui_data.selecting_roi = 0;
+    gui_data.selecting_line = 0;
+    gui_data.is_dragging = 0;
     
     // Carregar configuração se especificada
     if (current_config.config_file_path[0]) {
@@ -526,4 +640,229 @@ void gui_run() {
 // Libera recursos da interface gráfica
 void gui_cleanup() {
     // Nada a fazer aqui, GTK cuida da limpeza
+}
+
+// ==========================
+// Implementações auxiliares
+// ==========================
+
+static void load_preview_from_video(const char* path) {
+    try {
+        cv::VideoCapture cap;
+        cap.open(path);
+        if (!cap.isOpened()) {
+            update_status("Não foi possível abrir o vídeo para pré-visualização");
+            gui_data.has_preview = 0;
+            return;
+        }
+        cap.read(gui_data.preview_bgr);
+        cap.release();
+        if (gui_data.preview_bgr.empty()) {
+            update_status("Não foi possível ler frame do vídeo");
+            gui_data.has_preview = 0;
+            return;
+        }
+        gui_data.video_width = gui_data.preview_bgr.cols;
+        gui_data.video_height = gui_data.preview_bgr.rows;
+        gui_data.has_preview = 1;
+        gui_data.zoom_scale = 1.0; // reset zoom
+    } catch (...) {
+        update_status("Falha inesperada ao carregar pré-visualização");
+        gui_data.has_preview = 0;
+    }
+}
+
+static void draw_text(cairo_t* cr, const char* text, double x, double y) {
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 14);
+    cairo_move_to(cr, x+1, y+1);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.6);
+    cairo_show_text(cr, text);
+    cairo_move_to(cr, x, y);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.95);
+    cairo_show_text(cr, text);
+}
+
+static gboolean on_draw(GtkWidget* widget, cairo_t* cr, gpointer user_data) {
+    int alloc_w = gtk_widget_get_allocated_width(widget);
+    int alloc_h = gtk_widget_get_allocated_height(widget);
+
+    // Fundo
+    cairo_set_source_rgb(cr, 0.1, 0.1, 0.1);
+    cairo_paint(cr);
+
+    if (!gui_data.has_preview || gui_data.preview_bgr.empty()) {
+        draw_text(cr, "Selecione um vídeo para pré-visualizar.", 20, 30);
+        draw_text(cr, "Controles: + aumenta zoom, - diminui, 0 reset | R reset ROI/Linha | S salvar config", 20, 55);
+        return FALSE;
+    }
+
+    // Converter para RGB
+    cv::Mat rgb;
+    if (gui_data.preview_bgr.channels() == 3) {
+        cv::cvtColor(gui_data.preview_bgr, rgb, cv::COLOR_BGR2RGB);
+    } else if (gui_data.preview_bgr.channels() == 4) {
+        cv::cvtColor(gui_data.preview_bgr, rgb, cv::COLOR_BGRA2RGBA);
+    } else {
+        cv::cvtColor(gui_data.preview_bgr, rgb, cv::COLOR_GRAY2RGB);
+    }
+
+    double fit_scale = std::min(alloc_w / (double)rgb.cols, alloc_h / (double)rgb.rows);
+    if (fit_scale <= 0) fit_scale = 1.0;
+    double scale = fit_scale * (gui_data.zoom_scale > 0 ? gui_data.zoom_scale : 1.0);
+    int draw_w = (int)std::round(rgb.cols * scale);
+    int draw_h = (int)std::round(rgb.rows * scale);
+
+    // Escalar pixbuf
+    GdkPixbuf* src = gdk_pixbuf_new_from_data(
+        rgb.data, GDK_COLORSPACE_RGB, FALSE, 8, rgb.cols, rgb.rows, (int)rgb.step, NULL, NULL);
+    GdkPixbuf* scaled = gdk_pixbuf_scale_simple(src, draw_w, draw_h, GDK_INTERP_BILINEAR);
+    g_object_unref(src);
+
+    // Desenhar imagem
+    gdk_cairo_set_source_pixbuf(cr, scaled, 0, 0);
+    cairo_paint(cr);
+
+    // Overlays: ROI
+    if (gui_data.has_roi && gui_data.roi_rect.width > 0 && gui_data.roi_rect.height > 0) {
+        double x = gui_data.roi_rect.x * scale;
+        double y = gui_data.roi_rect.y * scale;
+        double w = gui_data.roi_rect.width * scale;
+        double h = gui_data.roi_rect.height * scale;
+        // Área semi-transparente
+        cairo_set_source_rgba(cr, 0.0, 1.0, 0.0, 0.15);
+        cairo_rectangle(cr, x, y, w, h);
+        cairo_fill(cr);
+        // Borda
+        cairo_set_source_rgba(cr, 0.0, 1.0, 0.0, 0.9);
+        cairo_set_line_width(cr, 2.0);
+        cairo_rectangle(cr, x, y, w, h);
+        cairo_stroke(cr);
+    }
+
+    // Overlays: Linha de contagem
+    if (gui_data.counting_line > 0) {
+        double ly = gui_data.counting_line * scale;
+        cairo_set_source_rgba(cr, 0.2, 0.6, 1.0, 0.9);
+        cairo_set_line_width(cr, 2.0);
+        cairo_move_to(cr, 0, ly);
+        cairo_line_to(cr, draw_w, ly);
+        cairo_stroke(cr);
+    }
+
+    // Infos
+    char info[256];
+    snprintf(info, sizeof(info), "Resolução: %dx%d  |  Zoom: %.2fx",
+             gui_data.video_width, gui_data.video_height, gui_data.zoom_scale);
+    draw_text(cr, info, 10, 20);
+    if (gui_data.has_roi) {
+        snprintf(info, sizeof(info), "ROI: x=%d y=%d w=%d h=%d",
+                 gui_data.roi_rect.x, gui_data.roi_rect.y, gui_data.roi_rect.width, gui_data.roi_rect.height);
+        draw_text(cr, info, 10, 40);
+    }
+    snprintf(info, sizeof(info), "Linha Y: %d", gui_data.counting_line);
+    draw_text(cr, info, 10, 60);
+
+    g_object_unref(scaled);
+    return FALSE;
+}
+
+static cv::Point map_display_to_original(double x, double y, GtkWidget* widget) {
+    int alloc_w = gtk_widget_get_allocated_width(widget);
+    int alloc_h = gtk_widget_get_allocated_height(widget);
+    double fit_scale = std::min(alloc_w / (double)gui_data.video_width, alloc_h / (double)gui_data.video_height);
+    if (fit_scale <= 0) fit_scale = 1.0;
+    double scale = fit_scale * (gui_data.zoom_scale > 0 ? gui_data.zoom_scale : 1.0);
+    int ox = (int)std::round(x / scale);
+    int oy = (int)std::round(y / scale);
+    // Clampar
+    ox = std::max(0, std::min(ox, gui_data.video_width - 1));
+    oy = std::max(0, std::min(oy, gui_data.video_height - 1));
+    return cv::Point(ox, oy);
+}
+
+static gboolean on_button_press(GtkWidget* widget, GdkEventButton* event, gpointer user_data) {
+    if (!gui_data.has_preview) return FALSE;
+    if (event->button == 1) {
+        if (gui_data.selecting_roi) {
+            gui_data.is_dragging = 1;
+            gui_data.drag_start_orig = map_display_to_original(event->x, event->y, widget);
+            gui_data.roi_rect = cv::Rect(gui_data.drag_start_orig.x, gui_data.drag_start_orig.y, 0, 0);
+            gui_data.has_roi = 1;
+            queue_redraw();
+        } else if (gui_data.selecting_line) {
+            cv::Point p = map_display_to_original(event->x, event->y, widget);
+            gui_data.counting_line = p.y;
+            gtk_spin_button_set_value(GTK_SPIN_BUTTON(gui_data.line_spin), gui_data.counting_line);
+            queue_redraw();
+        }
+    }
+    return TRUE;
+}
+
+static gboolean on_button_release(GtkWidget* widget, GdkEventButton* event, gpointer user_data) {
+    if (gui_data.is_dragging && event->button == 1) {
+        gui_data.is_dragging = 0;
+        queue_redraw();
+    }
+    return TRUE;
+}
+
+static gboolean on_motion_notify(GtkWidget* widget, GdkEventMotion* event, gpointer user_data) {
+    if (gui_data.is_dragging && gui_data.selecting_roi) {
+        cv::Point p = map_display_to_original(event->x, event->y, widget);
+        int x0 = std::min(gui_data.drag_start_orig.x, p.x);
+        int y0 = std::min(gui_data.drag_start_orig.y, p.y);
+        int x1 = std::max(gui_data.drag_start_orig.x, p.x);
+        int y1 = std::max(gui_data.drag_start_orig.y, p.y);
+        gui_data.roi_rect = cv::Rect(x0, y0, x1 - x0, y1 - y0);
+        gui_data.has_roi = (gui_data.roi_rect.width > 0 && gui_data.roi_rect.height > 0);
+        queue_redraw();
+    }
+    return TRUE;
+}
+
+static gboolean on_key_press(GtkWidget* widget, GdkEventKey* event, gpointer user_data) {
+    switch (event->keyval) {
+        case GDK_KEY_plus:
+        case GDK_KEY_KP_Add:
+            gui_data.zoom_scale = std::min(4.0, gui_data.zoom_scale + 0.25);
+            queue_redraw();
+            break;
+        case GDK_KEY_minus:
+        case GDK_KEY_KP_Subtract:
+            gui_data.zoom_scale = std::max(0.25, gui_data.zoom_scale - 0.25);
+            queue_redraw();
+            break;
+        case GDK_KEY_0:
+        case GDK_KEY_KP_0:
+            gui_data.zoom_scale = 1.0;
+            queue_redraw();
+            break;
+        case GDK_KEY_r:
+        case GDK_KEY_R:
+            gui_data.has_roi = 0;
+            gui_data.roi_rect = cv::Rect(0,0,0,0);
+            gui_data.counting_line = 0;
+            gtk_spin_button_set_value(GTK_SPIN_BUTTON(gui_data.line_spin), gui_data.counting_line);
+            queue_redraw();
+            break;
+        case GDK_KEY_s:
+        case GDK_KEY_S:
+            // salvar usando último caminho se houver ou pedir
+            if (current_config.config_file_path[0]) {
+                if (gui_save_config(current_config.config_file_path)) {
+                    update_status("Configuração salva com sucesso");
+                } else {
+                    update_status("Erro ao salvar configuração");
+                }
+            } else {
+                on_save_config_button_clicked(NULL, NULL);
+            }
+            break;
+        default:
+            break;
+    }
+    return FALSE;
 }
