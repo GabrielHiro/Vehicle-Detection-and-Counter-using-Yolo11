@@ -1,0 +1,57 @@
+# Compilação e Build
+
+# Dependências necessárias (Ubuntu/Debian)
+install_deps:
+	sudo apt update
+	sudo apt install -y build-essential cmake pkg-config
+	sudo apt install -y libopencv-dev python3-dev python3-pip
+	sudo apt install -y libeigen3-dev libatlas-base-dev
+
+# Compilação usando CMake (recomendado)
+build:
+	mkdir -p build
+	cd build && cmake .. && make -j$(nproc)
+
+# Compilação usando Makefile direto
+build-make:
+	make -j$(nproc)
+
+# Limpeza
+clean:
+	rm -rf build/
+	make clean
+
+# Instalação
+install: build
+	cd build && sudo make install
+
+# Conversão de modelo para ONNX
+convert-model:
+	python3 convert_to_onnx.py ../yolo11n.pt
+	python3 convert_to_onnx.py ../yolo11s.pt
+	python3 convert_to_onnx.py ../yolo11m.pt
+	python3 convert_to_onnx.py ../yolo11l.pt
+
+# Teste rápido
+test: build
+	./build/VehicleDetectionCounter -h
+
+# Executar com vídeo de exemplo
+run-example: build
+	./build/VehicleDetectionCounter -m yolo11n.onnx -i "../test videos/test video_1.mp4" -o output_cpp.mp4
+
+# Executar apenas detecção (sem gravar vídeo)
+run-detection: build
+	./build/VehicleDetectionCounter -m yolo11n.onnx -i "../test videos/test video_1.mp4"
+
+# Debug build
+debug:
+	mkdir -p build
+	cd build && cmake -DCMAKE_BUILD_TYPE=Debug .. && make -j$(nproc)
+
+# Release optimized build
+release:
+	mkdir -p build
+	cd build && cmake -DCMAKE_BUILD_TYPE=Release .. && make -j$(nproc)
+
+.PHONY: install_deps build build-make clean install convert-model test run-example run-detection debug release
