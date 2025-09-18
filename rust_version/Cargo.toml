@@ -1,0 +1,33 @@
+[package]
+name = "vehicle-detection-counter"
+version = "1.0.0"
+edition = "2021"
+authors = ["Vehicle Detection Team"]
+description = "High-performance vehicle detection and counting in Rust"
+
+[[bin]]
+name = "vehicle_counter"
+path = "src/main.rs"
+
+[dependencies]
+opencv = "0.75"
+serde = { version = "1.0.130", features = ["derive"] }
+serde_json = "1.0.80"
+toml = "0.5.8"
+clap = { version = "3.2", features = ["derive"] }
+anyhow = "1.0.65"
+log = "0.4.17"
+env_logger = "0.9.1"
+image = "0.24.0"
+ndarray = "0.15.6"
+chrono = { version = "0.4.22", features = ["serde"] }
+
+[dependencies.tokio]
+version = "1.20"
+features = ["full"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
